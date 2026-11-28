@@ -52,6 +52,7 @@ fun parseFeed(text: String, zone: ZoneId): ParsedFeed {
 private val FOLD = Regex("\r?\n[ \t]")
 private val DATE = DateTimeFormatter.BASIC_ISO_DATE
 private val DATE_TIME = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss")
+private val DATE_TIME_NO_SECONDS = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmm")
 
 private class ContentLine(val name: String, val params: Map<String, String>, val value: String)
 
@@ -139,14 +140,18 @@ private fun parseDate(line: ContentLine, zone: ZoneId): DateValue? {
             line.params["VALUE"].equals("DATE", ignoreCase = true) || value.length == 8 ->
                 DateValue.Day(LocalDate.parse(value, DATE))
             value.endsWith("Z") ->
-                DateValue.Moment(LocalDateTime.parse(value.dropLast(1), DATE_TIME).toInstant(ZoneOffset.UTC))
+                DateValue.Moment(parseDateTime(value.dropLast(1)).toInstant(ZoneOffset.UTC))
             else ->
-                DateValue.Moment(LocalDateTime.parse(value, DATE_TIME).atZone(zoneFor(line, zone)).toInstant())
+                DateValue.Moment(parseDateTime(value).atZone(zoneFor(line, zone)).toInstant())
         }
     } catch (_: DateTimeParseException) {
         null
     }
 }
+
+private fun parseDateTime(value: String): LocalDateTime =
+    runCatching { LocalDateTime.parse(value, DATE_TIME) }
+        .getOrElse { LocalDateTime.parse(value, DATE_TIME_NO_SECONDS) }
 
 private fun zoneFor(line: ContentLine, fallback: ZoneId): ZoneId {
     val tzid = line.params["TZID"] ?: return fallback

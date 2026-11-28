@@ -24,7 +24,11 @@ sealed interface ClubUrlResult {
     data class Invalid(val message: String) : ClubUrlResult
 }
 
-fun parseClubBookingUrl(raw: String, displayName: String = "", timeZone: String = "America/New_York"): ClubUrlResult {
+fun parseClubBookingUrl(
+    raw: String,
+    displayName: String = "",
+    timeZone: String = java.time.ZoneId.systemDefault().id,
+): ClubUrlResult {
     val text = raw.trim()
     if (text.isEmpty()) return ClubUrlResult.Invalid("Paste your club booking link.")
 

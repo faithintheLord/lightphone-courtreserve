@@ -18,7 +18,10 @@ import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 class HttpCourtReservePortal(
     private val client: HttpClient = defaultClient(),
@@ -83,11 +86,14 @@ class HttpCourtReservePortal(
 
     override suspend fun book(session: Session, slot: OpenSlot, courtId: Int): PortalResult<Reservation> =
         authorized(session) {
+            val zone = ZoneId.of(session.club.timeZone)
+            val token = fetchVerificationToken(session)
             client.get("${session.club.baseUrl}/Online/ReservationsApi/CreateReservation/${session.club.orgId}") {
                 header(HttpHeaders.Cookie, session.cookieHeader)
                 parameter("isApiCall", true)
-                parameter("start", formatIsoLocal(slot.start))
-                parameter("end", formatIsoLocal(slot.end))
+                token?.let { parameter("__RequestVerificationToken", it) }
+                parameter("start", formatIsoLocal(slot.start, zone))
+                parameter("end", formatIsoLocal(slot.end, zone))
                 parameter("courtType", slot.courtTypeId)
                 parameter("courtId", courtId)
                 parameter("customSchedulerId", session.club.schedulerId)
@@ -101,9 +107,11 @@ class HttpCourtReservePortal(
 
     override suspend fun cancel(session: Session, reservationId: String): PortalResult<Unit> =
         authorized(session) {
+            val token = fetchVerificationToken(session)
             client.get("${session.club.baseUrl}/Online/ReservationsApi/CancelReservation/${session.club.orgId}") {
                 header(HttpHeaders.Cookie, session.cookieHeader)
                 parameter("isApiCall", true)
+                token?.let { parameter("__RequestVerificationToken", it) }
                 parameter("reservationId", reservationId)
             }
         }.mapBody { }
@@ -147,6 +155,12 @@ class HttpCourtReservePortal(
                 json(Json { ignoreUnknownKeys = true })
             }
             expectSuccess = false
+            engine {
+                config {
+                    followRedirects(false)
+                    followSslRedirects(false)
+                }
+            }
         }
 
         fun buildConsolidatedJson(club: ClubRef, date: LocalDate): String {
@@ -162,13 +176,18 @@ class HttpCourtReservePortal(
             return Json { ignoreUnknownKeys = true }.encodeToString(payload)
         }
 
-        private val TOKEN = Regex(
+        private val TOKEN_NAME_FIRST = Regex(
             """name=["']__RequestVerificationToken["'][^>]*value=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val TOKEN_VALUE_FIRST = Regex(
+            """value=["']([^"']+)["'][^>]*name=["']__RequestVerificationToken["']""",
             RegexOption.IGNORE_CASE,
         )
 
         fun parseVerificationToken(html: String): String? =
-            TOKEN.find(html)?.groupValues?.get(1)
+            TOKEN_NAME_FIRST.find(html)?.groupValues?.get(1)
+                ?: TOKEN_VALUE_FIRST.find(html)?.groupValues?.get(1)
 
         fun parseSetCookieHeader(header: String): Map<String, String> {
             val parts = header.substringBefore(';').trim()
@@ -198,10 +217,19 @@ class HttpCourtReservePortal(
             else -> PortalResult.Success(response.bodyAsText())
         }
 
-        fun formatIsoLocal(instant: java.time.Instant): String =
-            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
-                .withZone(java.time.ZoneOffset.UTC)
-                .format(instant)
+        fun formatIsoLocal(instant: Instant, zone: ZoneId): String =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss").withZone(zone).format(instant)
+    }
+
+    private suspend fun fetchVerificationToken(session: Session): String? {
+        val response = client.get(
+            "${session.club.baseUrl}/Online/Reservations/Bookings/${session.club.orgId}",
+        ) {
+            header(HttpHeaders.Cookie, session.cookieHeader)
+            parameter("sId", session.club.schedulerId)
+        }
+        if (!response.status.isSuccess()) return null
+        return parseVerificationToken(response.bodyAsText())
     }
 }
 
@@ -256,7 +284,7 @@ private data class CreateReservationResponse(
             location = Location,
             start = parseMsDate(Start) ?: slot.start,
             end = parseMsDate(End) ?: slot.end,
-            cancellable = CanCancel ?: true,
+            cancellable = CanCancel == true,
         )
     }
 }
@@ -292,7 +320,7 @@ private data class MyReservationDto(
             location = Location,
             start = start,
             end = end,
-            cancellable = CanCancel ?: true,
+            cancellable = CanCancel == true,
         )
     }
 }

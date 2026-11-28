@@ -62,12 +62,13 @@ class CourtsScreen(sealedActivity: SealedLightActivity) :
                         ui = ui,
                         onClub = { promptClubUrl(it) },
                         onEmail = { promptEmail(it) },
+                        onTimeZone = { promptTimeZone(it) },
                         onPassword = { promptPassword() },
                         onSignIn = { promptPassword() },
                     )
                     is CourtsUi.Home -> HomeContent(ui, viewModel)
-                    is CourtsUi.Book -> BookContent(ui, viewModel)
-                    is CourtsUi.Detail -> DetailContent(ui, viewModel)
+                    is CourtsUi.Book -> BookContent(ui, viewModel, screenState.actionInFlight)
+                    is CourtsUi.Detail -> DetailContent(ui, viewModel, screenState.actionInFlight)
                     is CourtsUi.Settings -> SettingsContent(
                         ui = ui,
                         onFeed = { promptFeedUrl(it) },
@@ -91,6 +92,19 @@ class CourtsScreen(sealedActivity: SealedLightActivity) :
         ) { result ->
             if (result is LightTextEditResult.Submitted) {
                 viewModel.updateSetupDraft { it.copy(clubUrl = result.text.trim()) }
+            }
+        }
+    }
+
+    private fun promptTimeZone(draft: SetupDraft) {
+        editText(
+            title = "Club time zone",
+            text = draft.timeZone,
+            singleLine = true,
+            submitIcon = LightIcons.ACCEPT,
+        ) { result ->
+            if (result is LightTextEditResult.Submitted) {
+                viewModel.updateSetupDraft { it.copy(timeZone = result.text.trim()) }
             }
         }
     }
@@ -151,6 +165,7 @@ private fun SetupContent(
     ui: CourtsUi.Setup,
     onClub: (SetupDraft) -> Unit,
     onEmail: (SetupDraft) -> Unit,
+    onTimeZone: (SetupDraft) -> Unit,
     onPassword: () -> Unit,
     onSignIn: () -> Unit,
 ) {
@@ -159,6 +174,7 @@ private fun SetupContent(
         Column(Modifier.weight(1f).padding(horizontal = 1f.gridUnitsAsDp())) {
             LightText(text = "Sign in with your club booking link.", variant = LightTextVariant.Paragraph)
             SetupRow("Club link", ui.draft.clubUrl.ifBlank { "Tap to paste link" }) { onClub(ui.draft) }
+            SetupRow("Time zone", ui.draft.timeZone) { onTimeZone(ui.draft) }
             SetupRow("Email", ui.draft.email.ifBlank { "Tap to enter email" }) { onEmail(ui.draft) }
             SetupRow("Password", "Tap to enter password", onClick = onPassword)
             if (ui.busy) {
@@ -240,19 +256,20 @@ private fun ReservationRow(reservation: Reservation, zone: ZoneId, onClick: () -
 }
 
 @Composable
-private fun BookContent(ui: CourtsUi.Book, viewModel: CourtsViewModel) {
+private fun BookContent(ui: CourtsUi.Book, viewModel: CourtsViewModel, actionInFlight: Boolean) {
     val zone = ZoneId.of(ui.session.club.timeZone)
     when (val step = ui.step) {
-        is BookStep.PickDate -> BookPickDate(step.selected, viewModel::selectBookDate, viewModel::goBack)
+        is BookStep.PickDate -> BookPickDate(step, viewModel::selectBookDate, viewModel::goBack)
         is BookStep.PickSlot -> BookPickSlot(step, zone, viewModel::selectSlot, viewModel::goBack)
         is BookStep.PickCourt -> BookPickCourt(step.slot, viewModel::selectCourt, viewModel::goBack)
-        is BookStep.Confirm -> BookConfirm(step, zone, viewModel::confirmBook, viewModel::goBack)
+        is BookStep.Confirm -> BookConfirm(step, zone, actionInFlight, viewModel::confirmBook, viewModel::goBack)
     }
 }
 
 @Composable
-private fun BookPickDate(selected: LocalDate, onPick: (LocalDate) -> Unit, onBack: () -> Unit) {
-    val dates = (0 until 7).map { selected.plusDays(it.toLong()) }
+private fun BookPickDate(step: BookStep.PickDate, onPick: (LocalDate) -> Unit, onBack: () -> Unit) {
+    val dates = (0 until 7).map { step.today.plusDays(it.toLong()) }
+    val selected = step.selected
     val label = DateTimeFormatter.ofPattern("EEE MMM d")
     Column(Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(onBack), center = LightTopBarCenter.Text("Pick day"))
@@ -264,7 +281,8 @@ private fun BookPickDate(selected: LocalDate, onPick: (LocalDate) -> Unit, onBac
                         .lightClickable { onPick(date) }
                         .padding(bottom = 1f.gridUnitsAsDp()),
                 ) {
-                    LightText(text = label.format(date), variant = LightTextVariant.Copy)
+                    val variant = if (date == selected) LightTextVariant.Heading else LightTextVariant.Copy
+                    LightText(text = label.format(date), variant = variant)
                 }
             }
         }
@@ -315,7 +333,13 @@ private fun BookPickCourt(slot: OpenSlot, onPick: (OpenSlot, Int) -> Unit, onBac
 }
 
 @Composable
-private fun BookConfirm(step: BookStep.Confirm, zone: ZoneId, onConfirm: () -> Unit, onBack: () -> Unit) {
+private fun BookConfirm(
+    step: BookStep.Confirm,
+    zone: ZoneId,
+    actionInFlight: Boolean,
+    onConfirm: () -> Unit,
+    onBack: () -> Unit,
+) {
     Column(Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(onBack), center = LightTopBarCenter.Text("Confirm"))
         Column(Modifier.weight(1f).padding(horizontal = 1f.gridUnitsAsDp())) {
@@ -323,12 +347,16 @@ private fun BookConfirm(step: BookStep.Confirm, zone: ZoneId, onConfirm: () -> U
             LightText(text = formatTimeRange(step.slot.start, step.slot.end, zone), variant = LightTextVariant.Copy)
             LightText(text = "Court #${step.courtId}", variant = LightTextVariant.Copy)
         }
-        LightBottomBar(items = listOf(LightBarButton.Text(text = "BOOK", onClick = onConfirm)))
+        val label = if (actionInFlight) "BOOKING…" else "BOOK"
+        LightBottomBar(items = listOf(LightBarButton.Text(text = label, onClick = onConfirm)))
+        if (actionInFlight) {
+            LightText(text = "Working…", variant = LightTextVariant.Detail)
+        }
     }
 }
 
 @Composable
-private fun DetailContent(ui: CourtsUi.Detail, viewModel: CourtsViewModel) {
+private fun DetailContent(ui: CourtsUi.Detail, viewModel: CourtsViewModel, actionInFlight: Boolean) {
     val zone = ZoneId.of(ui.session.club.timeZone)
     Column(Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(viewModel::goBack), center = LightTopBarCenter.Text("Booking"))
@@ -339,7 +367,8 @@ private fun DetailContent(ui: CourtsUi.Detail, viewModel: CourtsViewModel) {
             ui.reservation.location?.let { LightText(text = it, variant = LightTextVariant.Detail) }
         }
         if (ui.reservation.cancellable) {
-            LightBottomBar(items = listOf(LightBarButton.Text(text = "CANCEL", onClick = viewModel::cancelReservation)))
+            val label = if (actionInFlight) "CANCELLING…" else "CANCEL"
+            LightBottomBar(items = listOf(LightBarButton.Text(text = label, onClick = viewModel::cancelReservation)))
         }
     }
 }
@@ -360,7 +389,7 @@ private fun SettingsContent(
             }
             SetupRow("Calendar feed", ui.feedUrl.ifBlank { "Optional backup list" }) { onFeed(ui.feedUrl) }
             LightText(
-                text = "Password and session stay on this phone. They are never logged.",
+                text = "Your session cookie stays on this phone, encrypted. It is never logged.",
                 variant = LightTextVariant.Detail,
                 modifier = Modifier.padding(top = 1f.gridUnitsAsDp()),
             )

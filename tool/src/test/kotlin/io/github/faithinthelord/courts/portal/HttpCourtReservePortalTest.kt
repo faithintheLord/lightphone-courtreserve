@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -103,10 +104,29 @@ class HttpCourtReservePortalTest {
     }
 
     @Test
+    fun parseVerificationTokenValueBeforeName() {
+        val html = """<input type="hidden" value="tok-b" name="__RequestVerificationToken" />"""
+        assertEquals("tok-b", HttpCourtReservePortal.parseVerificationToken(html))
+    }
+
+    @Test
+    fun formatIsoLocalUsesClubZone() {
+        val instant = Instant.parse("2026-11-28T20:00:00Z")
+        val formatted = HttpCourtReservePortal.formatIsoLocal(instant, ZoneId.of("America/Los_Angeles"))
+        assertEquals("2026-11-28T12:00:00", formatted)
+    }
+
+    @Test
     fun booksAndCancels() {
         runBlocking {
         val engine = MockEngine { request ->
             when {
+                request.url.encodedPath.contains("/Bookings/") ->
+                    respond(
+                        """<input value="tok" name="__RequestVerificationToken" />""",
+                        HttpStatusCode.OK,
+                        headersOf(HttpHeaders.ContentType, "text/html"),
+                    )
                 request.url.encodedPath.contains("CreateReservation") ->
                     respond(
                         """{"ReservationId":"99","CourtName":"Court #11","Title":"Pickleball","CanCancel":true}""",

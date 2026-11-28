@@ -5,15 +5,16 @@ import io.github.faithinthelord.courts.portal.Reservation
 import io.github.faithinthelord.courts.portal.Session
 import io.github.faithinthelord.courts.schedule.DayGroup
 import java.time.LocalDate
+import java.time.ZoneId
 
 data class SetupDraft(
     val clubUrl: String = "",
     val email: String = "",
-    val timeZone: String = "America/New_York",
+    val timeZone: String = ZoneId.systemDefault().id,
 )
 
 sealed interface BookStep {
-    data class PickDate(val selected: LocalDate) : BookStep
+    data class PickDate(val selected: LocalDate, val today: LocalDate) : BookStep
     data class PickSlot(val date: LocalDate, val slots: List<OpenSlot>, val loading: Boolean = false) : BookStep
     data class PickCourt(val slot: OpenSlot) : BookStep
     data class Confirm(val slot: OpenSlot, val courtId: Int) : BookStep
@@ -41,4 +42,5 @@ sealed interface CourtsUi {
 data class CourtsScreenState(
     val ui: CourtsUi = CourtsUi.Loading,
     val errorModal: String? = null,
+    val actionInFlight: Boolean = false,
 )

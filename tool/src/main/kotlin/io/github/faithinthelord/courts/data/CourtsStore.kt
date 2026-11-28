@@ -16,8 +16,9 @@ import kotlinx.serialization.json.Json
 object CourtsPreferences {
     val CLUB_JSON = stringPreferencesKey("club_json")
     val SESSION_EMAIL = stringPreferencesKey("session_email")
+    /** Legacy plaintext cookie; migrated to [COOKIE_CIPHER] on read. */
     val COOKIE_HEADER = stringPreferencesKey("cookie_header")
-    val PASSWORD = stringPreferencesKey("password")
+    val COOKIE_CIPHER = stringPreferencesKey("cookie_cipher")
     val RESERVATIONS_JSON = stringPreferencesKey("reservations_json")
     val FETCHED_AT = longPreferencesKey("fetched_at")
     val FEED_URL = stringPreferencesKey("feed_url")
@@ -38,31 +39,26 @@ private data class StoredReservation(
 class CourtsStore(
     private val dataStore: DataStore<Preferences>,
     private val json: Json = Json { ignoreUnknownKeys = true },
+    private val cipher: SessionCipher = AndroidSessionCipher(),
 ) {
     suspend fun readSession(): Session? {
         val prefs = dataStore.data.first()
         val clubJson = prefs[CourtsPreferences.CLUB_JSON] ?: return null
         val email = prefs[CourtsPreferences.SESSION_EMAIL] ?: return null
-        val cookies = prefs[CourtsPreferences.COOKIE_HEADER] ?: return null
+        val cookie = readCookieHeader(prefs) ?: return null
         val club = json.decodeFromString<ClubRef>(clubJson)
-        return Session(club = club, email = email, cookieHeader = cookies)
+        return Session(club = club, email = email, cookieHeader = cookie)
     }
 
-    suspend fun saveSession(session: Session, password: String?) {
+    suspend fun saveSession(session: Session) {
         dataStore.edit { prefs ->
             prefs[CourtsPreferences.CLUB_JSON] = json.encodeToString(session.club)
             prefs[CourtsPreferences.SESSION_EMAIL] = session.email
-            prefs[CourtsPreferences.COOKIE_HEADER] = session.cookieHeader
+            prefs[CourtsPreferences.COOKIE_CIPHER] = cipher.encrypt(session.cookieHeader)
+            prefs.remove(CourtsPreferences.COOKIE_HEADER)
             prefs[CourtsPreferences.TIME_ZONE] = session.club.timeZone
-            if (password.isNullOrBlank()) {
-                prefs.remove(CourtsPreferences.PASSWORD)
-            } else {
-                prefs[CourtsPreferences.PASSWORD] = password
-            }
         }
     }
-
-    suspend fun readPassword(): String? = dataStore.data.first()[CourtsPreferences.PASSWORD]
 
     suspend fun readReservations(): List<Reservation> {
         val prefs = dataStore.data.first()
@@ -84,7 +80,11 @@ class CourtsStore(
 
     suspend fun saveFeedUrl(url: String?) {
         dataStore.edit { prefs ->
-            if (url.isNullOrBlank()) prefs.remove(CourtsPreferences.FEED_URL) else prefs[CourtsPreferences.FEED_URL] = url.trim()
+            if (url.isNullOrBlank()) {
+                prefs.remove(CourtsPreferences.FEED_URL)
+            } else {
+                prefs[CourtsPreferences.FEED_URL] = url.trim()
+            }
         }
     }
 
@@ -92,12 +92,29 @@ class CourtsStore(
         dataStore.edit { prefs ->
             prefs.remove(CourtsPreferences.SESSION_EMAIL)
             prefs.remove(CourtsPreferences.COOKIE_HEADER)
-            prefs.remove(CourtsPreferences.PASSWORD)
+            prefs.remove(CourtsPreferences.COOKIE_CIPHER)
+            prefs.remove(CourtsPreferences.CLUB_JSON)
+            prefs.remove(CourtsPreferences.RESERVATIONS_JSON)
+            prefs.remove(CourtsPreferences.FETCHED_AT)
+            prefs.remove(CourtsPreferences.FEED_URL)
+            prefs.remove(CourtsPreferences.TIME_ZONE)
         }
     }
 
     suspend fun clearAll() {
         dataStore.edit { it.clear() }
+    }
+
+    private suspend fun readCookieHeader(prefs: Preferences): String? {
+        prefs[CourtsPreferences.COOKIE_CIPHER]?.let { encoded ->
+            cipher.decrypt(encoded)?.let { return it }
+        }
+        val legacy = prefs[CourtsPreferences.COOKIE_HEADER] ?: return null
+        dataStore.edit { editPrefs ->
+            editPrefs[CourtsPreferences.COOKIE_CIPHER] = cipher.encrypt(legacy)
+            editPrefs.remove(CourtsPreferences.COOKIE_HEADER)
+        }
+        return legacy
     }
 }
 
