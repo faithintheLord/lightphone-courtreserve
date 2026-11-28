@@ -1,0 +1,16 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+*.apk
+*.jks
+!vendor/light-sdk/sdk/keys/lightsdk-dev.jks
+vendor/light-sdk/sdk/emulator/keys/platform.jks
+tool/build/
+.kotlin/
+**/__pycache__/
