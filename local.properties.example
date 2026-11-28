@@ -1,0 +1,5 @@
+# Android SDK location; copy this file to local.properties and set your path.
+# macOS Android Studio default:
+sdk.dir=/Users/your-user/Library/Android/sdk
+# JDK 17 is required. The current SDK uses public Maven/JitPack dependencies;
+# no GitHub Packages token is required.

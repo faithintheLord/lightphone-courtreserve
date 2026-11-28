@@ -14,3 +14,4 @@ vendor/light-sdk/sdk/emulator/keys/platform.jks
 tool/build/
 .kotlin/
 **/__pycache__/
+.gradle-home/
