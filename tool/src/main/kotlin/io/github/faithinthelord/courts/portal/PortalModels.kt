@@ -1,14 +1,35 @@
 package io.github.faithinthelord.courts.portal
 
 import io.github.faithinthelord.courts.club.ClubRef
+import io.github.faithinthelord.courts.club.MemberClub
 import kotlinx.serialization.Serializable
 import java.time.Instant
 
+/** One CourtReserve network login (all clubs). Host is typically app.courtreserve.com. */
+@Serializable
+data class NetworkSession(
+    val email: String,
+    val cookieHeader: String,
+    val host: String = DEFAULT_PORTAL_HOST,
+) {
+    val baseUrl: String get() = "https://$host"
+
+    companion object {
+        const val DEFAULT_PORTAL_HOST = "app.courtreserve.com"
+        const val BACKEND_HOST = "backend.courtreserve.com"
+        const val BACKEND_BASE = "https://backend.courtreserve.com"
+    }
+}
+
+/** Active booking session scoped to one club after selection. */
 @Serializable
 data class Session(
     val club: ClubRef,
     val email: String,
     val cookieHeader: String,
+    val networkHost: String = NetworkSession.DEFAULT_PORTAL_HOST,
+    val jwtToken: String? = null,
+    val requestData: String? = null,
 )
 
 data class Reservation(
@@ -52,3 +73,8 @@ fun PortalError.userMessage(): String = when (this) {
     is PortalError.Http -> "CourtReserve returned an error (HTTP $code)."
     is PortalError.Message -> text
 }
+
+data class SignedInNetwork(
+    val network: NetworkSession,
+    val clubs: List<MemberClub>,
+)
