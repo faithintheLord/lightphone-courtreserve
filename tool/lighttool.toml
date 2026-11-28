@@ -1,0 +1,7 @@
+[tool]
+id = "io.github.faithinthelord.courts"
+label = "Courts"
+versionCode = 1
+versionName = "0.1.0"
+permissions = ["android.permission.INTERNET"]
+serverPackage = "com.lightos"
