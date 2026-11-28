@@ -30,6 +30,8 @@ import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
+import io.github.faithinthelord.courts.club.ClubSearchHit
+import io.github.faithinthelord.courts.club.MemberClub
 import io.github.faithinthelord.courts.portal.OpenSlot
 import io.github.faithinthelord.courts.portal.Reservation
 import io.github.faithinthelord.courts.schedule.formatTimeRange
@@ -60,11 +62,24 @@ class CourtsScreen(sealedActivity: SealedLightActivity) :
                     CourtsUi.Loading -> LoadingContent()
                     is CourtsUi.Setup -> SetupContent(
                         ui = ui,
-                        onClub = { promptClubUrl(it) },
                         onEmail = { promptEmail(it) },
                         onTimeZone = { promptTimeZone(it) },
-                        onPassword = { promptPassword() },
+                        onAdvancedToggle = {
+                            viewModel.updateSetupDraft { d -> d.copy(useAdvancedUrl = !d.useAdvancedUrl) }
+                        },
+                        onClubUrl = { promptClubUrl(it) },
                         onSignIn = { promptPassword() },
+                    )
+                    is CourtsUi.ClubPicker -> ClubPickerContent(
+                        state = ui.state,
+                        onSearch = { promptSearch(ui.state.searchQuery) },
+                        onSelectMine = viewModel::selectMemberClub,
+                        onSelectHit = viewModel::selectSearchHit,
+                        onRefresh = viewModel::refreshMyClubs,
+                        onToggleAdvanced = { viewModel.toggleAdvancedClubUrl(!ui.state.showAdvanced) },
+                        onAdvancedUrl = { promptAdvancedUrl(ui.state.advancedUrl) },
+                        onSubmitAdvanced = viewModel::submitAdvancedClubUrl,
+                        onSignOut = viewModel::signOut,
                     )
                     is CourtsUi.Home -> HomeContent(ui, viewModel)
                     is CourtsUi.Book -> BookContent(ui, viewModel, screenState.actionInFlight)
@@ -72,6 +87,7 @@ class CourtsScreen(sealedActivity: SealedLightActivity) :
                     is CourtsUi.Settings -> SettingsContent(
                         ui = ui,
                         onFeed = { promptFeedUrl(it) },
+                        onChangeClub = viewModel::changeClub,
                         onSignOut = viewModel::signOut,
                         onBack = viewModel::goBack,
                     )
@@ -91,14 +107,40 @@ class CourtsScreen(sealedActivity: SealedLightActivity) :
             submitIcon = LightIcons.ACCEPT,
         ) { result ->
             if (result is LightTextEditResult.Submitted) {
-                viewModel.updateSetupDraft { it.copy(clubUrl = result.text.trim()) }
+                viewModel.updateSetupDraft { it.copy(clubUrl = result.text.trim(), useAdvancedUrl = true) }
+            }
+        }
+    }
+
+    private fun promptAdvancedUrl(current: String) {
+        editText(
+            title = "Club booking link",
+            text = current,
+            singleLine = true,
+            submitIcon = LightIcons.ACCEPT,
+        ) { result ->
+            if (result is LightTextEditResult.Submitted) {
+                viewModel.updateAdvancedClubUrl(result.text.trim())
+            }
+        }
+    }
+
+    private fun promptSearch(current: String) {
+        editText(
+            title = "Search clubs",
+            text = current,
+            singleLine = true,
+            submitIcon = LightIcons.ACCEPT,
+        ) { result ->
+            if (result is LightTextEditResult.Submitted) {
+                viewModel.updateClubSearch(result.text.trim())
             }
         }
     }
 
     private fun promptTimeZone(draft: SetupDraft) {
         editText(
-            title = "Club time zone",
+            title = "Time zone",
             text = draft.timeZone,
             singleLine = true,
             submitIcon = LightIcons.ACCEPT,
@@ -163,25 +205,147 @@ private fun LoadingContent() {
 @Composable
 private fun SetupContent(
     ui: CourtsUi.Setup,
-    onClub: (SetupDraft) -> Unit,
     onEmail: (SetupDraft) -> Unit,
     onTimeZone: (SetupDraft) -> Unit,
-    onPassword: () -> Unit,
+    onAdvancedToggle: () -> Unit,
+    onClubUrl: (SetupDraft) -> Unit,
     onSignIn: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         LightTopBar(center = LightTopBarCenter.Text("Courts"))
         Column(Modifier.weight(1f).padding(horizontal = 1f.gridUnitsAsDp())) {
-            LightText(text = "Sign in with your club booking link.", variant = LightTextVariant.Paragraph)
-            SetupRow("Club link", ui.draft.clubUrl.ifBlank { "Tap to paste link" }) { onClub(ui.draft) }
-            SetupRow("Time zone", ui.draft.timeZone) { onTimeZone(ui.draft) }
+            LightText(
+                text = "One CourtReserve login for all your clubs.",
+                variant = LightTextVariant.Paragraph,
+            )
             SetupRow("Email", ui.draft.email.ifBlank { "Tap to enter email" }) { onEmail(ui.draft) }
-            SetupRow("Password", "Tap to enter password", onClick = onPassword)
+            SetupRow("Time zone", ui.draft.timeZone) { onTimeZone(ui.draft) }
+            SetupRow("Password", "Tap to enter password", onClick = onSignIn)
+            SetupRow(
+                label = if (ui.draft.useAdvancedUrl) "Advanced URL on" else "Advanced: paste booking URL",
+                value = if (ui.draft.useAdvancedUrl) {
+                    ui.draft.clubUrl.ifBlank { "Tap to paste link" }
+                } else {
+                    "Optional fallback"
+                },
+                onClick = {
+                    if (ui.draft.useAdvancedUrl) onClubUrl(ui.draft) else onAdvancedToggle()
+                },
+            )
             if (ui.busy) {
-                LightText(text = "Signing in…", variant = LightTextVariant.Detail, modifier = Modifier.padding(top = 1f.gridUnitsAsDp()))
+                LightText(
+                    text = "Signing in…",
+                    variant = LightTextVariant.Detail,
+                    modifier = Modifier.padding(top = 1f.gridUnitsAsDp()),
+                )
             }
         }
         LightBottomBar(items = listOf(LightBarButton.Text(text = "SIGN IN", onClick = onSignIn)))
+    }
+}
+
+@Composable
+private fun ClubPickerContent(
+    state: ClubPickerState,
+    onSearch: () -> Unit,
+    onSelectMine: (MemberClub) -> Unit,
+    onSelectHit: (ClubSearchHit) -> Unit,
+    onRefresh: () -> Unit,
+    onToggleAdvanced: () -> Unit,
+    onAdvancedUrl: () -> Unit,
+    onSubmitAdvanced: () -> Unit,
+    onSignOut: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        LightTopBar(center = LightTopBarCenter.Text("My clubs"))
+        LightScrollView(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(start = 1f.gridUnitsAsDp()),
+        ) {
+            LightText(text = state.network.email, variant = LightTextVariant.Detail)
+            SetupRow("Search clubs", state.searchQuery.ifBlank { "Name, city, or sport" }, onClick = onSearch)
+            if (state.searching) {
+                LightText(text = "Searching…", variant = LightTextVariant.Detail)
+            }
+            if (state.searchResults.isNotEmpty()) {
+                LightText(
+                    text = "SEARCH",
+                    variant = LightTextVariant.Heading,
+                    modifier = Modifier.padding(top = 1f.gridUnitsAsDp(), bottom = 0.5f.gridUnitsAsDp()),
+                )
+                state.searchResults.forEach { hit ->
+                    ClubHitRow(hit) { onSelectHit(hit) }
+                }
+            }
+            LightText(
+                text = "MY CLUBS",
+                variant = LightTextVariant.Heading,
+                modifier = Modifier.padding(top = 1f.gridUnitsAsDp(), bottom = 0.5f.gridUnitsAsDp()),
+            )
+            if (state.myClubs.isEmpty()) {
+                LightText(text = "No clubs yet. Search to find and join one.", variant = LightTextVariant.Copy)
+            } else {
+                state.myClubs.forEach { club ->
+                    MemberClubRow(club) { onSelectMine(club) }
+                }
+            }
+            SetupRow(
+                label = if (state.showAdvanced) "Hide advanced URL" else "Advanced: paste booking URL",
+                value = if (state.showAdvanced) state.advancedUrl.ifBlank { "Tap to paste" } else "If search can't resolve a club",
+                onClick = {
+                    if (state.showAdvanced) onAdvancedUrl() else onToggleAdvanced()
+                },
+            )
+            if (state.showAdvanced && state.advancedUrl.isNotBlank()) {
+                LightText(
+                    text = "Tap USE LINK in the bar to open that club.",
+                    variant = LightTextVariant.Detail,
+                )
+            }
+            if (state.busy) {
+                LightText(text = "Working…", variant = LightTextVariant.Detail)
+            }
+        }
+        val buttons = buildList {
+            add(LightBarButton.Text(text = "REFRESH", onClick = onRefresh))
+            if (state.showAdvanced) {
+                add(LightBarButton.Text(text = "USE LINK", onClick = onSubmitAdvanced))
+            }
+            add(LightBarButton.Text(text = "SIGN OUT", onClick = onSignOut))
+        }
+        LightBottomBar(items = buttons)
+    }
+}
+
+@Composable
+private fun MemberClubRow(club: MemberClub, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .lightClickable(onClick = onClick)
+            .padding(bottom = 1f.gridUnitsAsDp()),
+    ) {
+        val title = if (club.isPrimary) "${club.name} (primary)" else club.name
+        LightText(text = title, variant = LightTextVariant.Copy)
+        club.location?.let { LightText(text = it, variant = LightTextVariant.Detail) }
+    }
+}
+
+@Composable
+private fun ClubHitRow(hit: ClubSearchHit, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .lightClickable(onClick = onClick)
+            .padding(bottom = 1f.gridUnitsAsDp()),
+    ) {
+        LightText(text = hit.name, variant = LightTextVariant.Copy)
+        val detail = listOfNotNull(hit.locationLabel(), hit.sports).joinToString(" · ")
+        if (detail.isNotBlank()) {
+            LightText(text = detail, variant = LightTextVariant.Detail)
+        }
     }
 }
 
@@ -291,9 +455,9 @@ private fun BookPickDate(step: BookStep.PickDate, onPick: (LocalDate) -> Unit, o
 
 @Composable
 private fun BookPickSlot(step: BookStep.PickSlot, zone: ZoneId, onPick: (OpenSlot) -> Unit, onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(onBack), center = LightTopBarCenter.Text("Open slots"))
-        LightScrollView(Modifier.weight(1f).padding(start = 1f.gridUnitsAsDp())) {
+        LightScrollView(modifier = Modifier.weight(1f).padding(start = 1f.gridUnitsAsDp())) {
             when {
                 step.loading -> LightText(text = "Loading slots…", variant = LightTextVariant.Copy)
                 step.slots.isEmpty() -> LightText(text = "No open slots this day.", variant = LightTextVariant.Copy)
@@ -315,7 +479,7 @@ private fun BookPickSlot(step: BookStep.PickSlot, zone: ZoneId, onPick: (OpenSlo
 
 @Composable
 private fun BookPickCourt(slot: OpenSlot, onPick: (OpenSlot, Int) -> Unit, onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(onBack), center = LightTopBarCenter.Text("Pick court"))
         LightScrollView(Modifier.weight(1f).padding(start = 1f.gridUnitsAsDp())) {
             slot.availableCourtIds.forEach { courtId ->
@@ -340,7 +504,7 @@ private fun BookConfirm(
     onConfirm: () -> Unit,
     onBack: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(onBack), center = LightTopBarCenter.Text("Confirm"))
         Column(Modifier.weight(1f).padding(horizontal = 1f.gridUnitsAsDp())) {
             LightText(text = step.slot.courtType, variant = LightTextVariant.Heading)
@@ -358,7 +522,7 @@ private fun BookConfirm(
 @Composable
 private fun DetailContent(ui: CourtsUi.Detail, viewModel: CourtsViewModel, actionInFlight: Boolean) {
     val zone = ZoneId.of(ui.session.club.timeZone)
-    Column(Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(viewModel::goBack), center = LightTopBarCenter.Text("Booking"))
         Column(Modifier.weight(1f).padding(horizontal = 1f.gridUnitsAsDp())) {
             LightText(text = ui.reservation.title, variant = LightTextVariant.Heading)
@@ -377,16 +541,23 @@ private fun DetailContent(ui: CourtsUi.Detail, viewModel: CourtsViewModel, actio
 private fun SettingsContent(
     ui: CourtsUi.Settings,
     onFeed: (String) -> Unit,
+    onChangeClub: () -> Unit,
     onSignOut: () -> Unit,
     onBack: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
         LightTopBar(leftButton = backButton(onBack), center = LightTopBarCenter.Text("Settings"))
-        Column(Modifier.weight(1f).padding(horizontal = 1f.gridUnitsAsDp())) {
-            ui.session?.let { session ->
+        Column(modifier = Modifier.weight(1f).padding(horizontal = 1f.gridUnitsAsDp())) {
+            ui.network?.let { net ->
+                LightText(text = "Signed in as ${net.email}", variant = LightTextVariant.Copy)
+            } ?: ui.session?.let { session ->
                 LightText(text = "Signed in as ${session.email}", variant = LightTextVariant.Copy)
+            }
+            ui.session?.let { session ->
+                LightText(text = "Active club: ${session.club.displayName}", variant = LightTextVariant.Copy)
                 LightText(text = session.club.host, variant = LightTextVariant.Detail)
             }
+            SetupRow("Change club", "Search or pick another club", onClick = onChangeClub)
             SetupRow("Calendar feed", ui.feedUrl.ifBlank { "Optional backup list" }) { onFeed(ui.feedUrl) }
             LightText(
                 text = "Your session cookie stays on this phone, encrypted. It is never logged.",

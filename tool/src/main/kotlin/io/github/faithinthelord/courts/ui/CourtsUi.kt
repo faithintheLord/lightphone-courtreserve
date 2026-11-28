@@ -1,5 +1,8 @@
 package io.github.faithinthelord.courts.ui
 
+import io.github.faithinthelord.courts.club.ClubSearchHit
+import io.github.faithinthelord.courts.club.MemberClub
+import io.github.faithinthelord.courts.portal.NetworkSession
 import io.github.faithinthelord.courts.portal.OpenSlot
 import io.github.faithinthelord.courts.portal.Reservation
 import io.github.faithinthelord.courts.portal.Session
@@ -8,8 +11,22 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 data class SetupDraft(
-    val clubUrl: String = "",
     val email: String = "",
+    val timeZone: String = ZoneId.systemDefault().id,
+    /** Advanced fallback: paste club booking URL instead of search/select. */
+    val clubUrl: String = "",
+    val useAdvancedUrl: Boolean = false,
+)
+
+data class ClubPickerState(
+    val network: NetworkSession,
+    val myClubs: List<MemberClub>,
+    val searchQuery: String = "",
+    val searchResults: List<ClubSearchHit> = emptyList(),
+    val searching: Boolean = false,
+    val busy: Boolean = false,
+    val showAdvanced: Boolean = false,
+    val advancedUrl: String = "",
     val timeZone: String = ZoneId.systemDefault().id,
 )
 
@@ -23,6 +40,7 @@ sealed interface BookStep {
 sealed interface CourtsUi {
     data object Loading : CourtsUi
     data class Setup(val draft: SetupDraft, val busy: Boolean = false) : CourtsUi
+    data class ClubPicker(val state: ClubPickerState) : CourtsUi
     data class Home(
         val session: Session,
         val groups: List<DayGroup>,
@@ -34,6 +52,7 @@ sealed interface CourtsUi {
     data class Detail(val session: Session, val reservation: Reservation) : CourtsUi
     data class Settings(
         val session: Session?,
+        val network: NetworkSession?,
         val feedUrl: String,
         val offlineAgeMinutes: Long? = null,
     ) : CourtsUi

@@ -4,18 +4,21 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.sdk.LightViewModel
+import io.github.faithinthelord.courts.club.ClubSearchHit
 import io.github.faithinthelord.courts.club.ClubUrlResult
+import io.github.faithinthelord.courts.club.MemberClub
 import io.github.faithinthelord.courts.club.parseClubBookingUrl
 import io.github.faithinthelord.courts.data.CourtsStore
+import io.github.faithinthelord.courts.feed.FeedUrl
+import io.github.faithinthelord.courts.feed.FeedUrlResult
 import io.github.faithinthelord.courts.portal.CourtReservePortal
 import io.github.faithinthelord.courts.portal.HttpCourtReservePortal
+import io.github.faithinthelord.courts.portal.NetworkSession
 import io.github.faithinthelord.courts.portal.OpenSlot
 import io.github.faithinthelord.courts.portal.PortalResult
 import io.github.faithinthelord.courts.portal.Reservation
 import io.github.faithinthelord.courts.portal.Session
 import io.github.faithinthelord.courts.portal.userMessage
-import io.github.faithinthelord.courts.feed.FeedUrl
-import io.github.faithinthelord.courts.feed.FeedUrlResult
 import io.github.faithinthelord.courts.schedule.groupReservationsByDay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,9 +43,11 @@ class CourtsViewModel(
     private val _uiState = MutableStateFlow(CourtsScreenState())
     val uiState: StateFlow<CourtsScreenState> = _uiState.asStateFlow()
 
+    private var network: NetworkSession? = null
     private var session: Session? = null
     private var homeBeforeNav: CourtsUi.Home? = null
     private var slotsJob: Job? = null
+    private var searchJob: Job? = null
     private var slotsRequestId = 0
 
     init {
@@ -67,14 +72,25 @@ class CourtsViewModel(
 
     private suspend fun boot() {
         setUi(CourtsUi.Loading)
-        val existing = store.readSession()
-        if (existing == null) {
-            setUi(CourtsUi.Setup(SetupDraft()))
-            return
+        val existingSession = store.readSession()
+        val existingNetwork = store.readNetworkSession()
+        when {
+            existingSession != null -> {
+                session = existingSession
+                network = existingNetwork ?: NetworkSession(
+                    email = existingSession.email,
+                    cookieHeader = existingSession.cookieHeader,
+                    host = existingSession.networkHost,
+                )
+                showHome(existingSession, store.readReservations(), offline = true)
+                refreshReservations(existingSession, quiet = true)
+            }
+            existingNetwork != null -> {
+                network = existingNetwork
+                showClubPicker(existingNetwork, store.readMemberClubs(), store.readTimeZone())
+            }
+            else -> setUi(CourtsUi.Setup(SetupDraft(timeZone = store.readTimeZone())))
         }
-        session = existing
-        showHome(existing, store.readReservations(), offline = true)
-        refreshReservations(existing, quiet = true)
     }
 
     fun updateSetupDraft(transform: (SetupDraft) -> SetupDraft) {
@@ -85,12 +101,6 @@ class CourtsViewModel(
     fun signIn(password: String) {
         val setup = _uiState.value.ui as? CourtsUi.Setup ?: return
         val draft = setup.draft
-        val parsed = parseClubBookingUrl(draft.clubUrl, timeZone = draft.timeZone)
-        if (parsed is ClubUrlResult.Invalid) {
-            showError(parsed.message)
-            return
-        }
-        val club = (parsed as ClubUrlResult.Valid).club
         if (draft.email.isBlank()) {
             showError("Enter the email you use for CourtReserve.")
             return
@@ -103,12 +113,196 @@ class CourtsViewModel(
             showError("Enter a valid time zone (e.g. America/Chicago).")
             return
         }
+        if (draft.useAdvancedUrl && draft.clubUrl.isNotBlank()) {
+            signInWithBookingUrl(setup, draft, password)
+            return
+        }
+        setUi(setup.copy(busy = true))
+        viewModelScope.launch {
+            store.saveTimeZone(draft.timeZone)
+            when (val result = withContext(Dispatchers.IO) { portal.signInNetwork(draft.email, password) }) {
+                is PortalResult.Failure -> setUi(setup.copy(busy = false), result.error.userMessage())
+                is PortalResult.Success -> {
+                    network = result.value.network
+                    store.saveNetworkSession(result.value.network, result.value.clubs)
+                    showClubPicker(result.value.network, result.value.clubs, draft.timeZone)
+                }
+            }
+        }
+    }
+
+    private fun signInWithBookingUrl(setup: CourtsUi.Setup, draft: SetupDraft, password: String) {
+        val parsed = parseClubBookingUrl(draft.clubUrl, timeZone = draft.timeZone)
+        if (parsed is ClubUrlResult.Invalid) {
+            showError(parsed.message)
+            return
+        }
+        val club = (parsed as ClubUrlResult.Valid).club
         setUi(setup.copy(busy = true))
         viewModelScope.launch {
             when (val result = withContext(Dispatchers.IO) { portal.signIn(club, draft.email, password) }) {
                 is PortalResult.Failure -> setUi(setup.copy(busy = false), result.error.userMessage())
                 is PortalResult.Success -> {
                     session = result.value
+                    network = NetworkSession(
+                        email = result.value.email,
+                        cookieHeader = result.value.cookieHeader,
+                        host = result.value.networkHost,
+                    )
+                    store.saveNetworkSession(network!!, emptyList())
+                    store.saveSession(result.value)
+                    showHome(result.value, emptyList(), offline = false)
+                    refreshReservations(result.value, quiet = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun showClubPicker(
+        net: NetworkSession,
+        clubs: List<MemberClub>,
+        timeZone: String,
+        searchQuery: String = "",
+        searchResults: List<ClubSearchHit> = emptyList(),
+        searching: Boolean = false,
+        busy: Boolean = false,
+        showAdvanced: Boolean = false,
+        advancedUrl: String = "",
+    ) {
+        setUi(
+            CourtsUi.ClubPicker(
+                ClubPickerState(
+                    network = net,
+                    myClubs = clubs,
+                    searchQuery = searchQuery,
+                    searchResults = searchResults,
+                    searching = searching,
+                    busy = busy,
+                    showAdvanced = showAdvanced,
+                    advancedUrl = advancedUrl,
+                    timeZone = timeZone,
+                ),
+            ),
+        )
+    }
+
+    fun updateClubSearch(query: String) {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker ?: return
+        val state = picker.state.copy(searchQuery = query)
+        setUi(picker.copy(state = state))
+        searchJob?.cancel()
+        if (query.trim().length < 2) {
+            setUi(picker.copy(state = state.copy(searchResults = emptyList(), searching = false)))
+            return
+        }
+        setUi(picker.copy(state = state.copy(searching = true)))
+        searchJob = viewModelScope.launch {
+            when (val result = withContext(Dispatchers.IO) { portal.searchClubs(query) }) {
+                is PortalResult.Success -> {
+                    val current = _uiState.value.ui as? CourtsUi.ClubPicker ?: return@launch
+                    if (current.state.searchQuery != query) return@launch
+                    setUi(current.copy(state = current.state.copy(searchResults = result.value, searching = false)))
+                }
+                is PortalResult.Failure -> {
+                    val current = _uiState.value.ui as? CourtsUi.ClubPicker ?: return@launch
+                    setUi(current.copy(state = current.state.copy(searching = false)), result.error.userMessage())
+                }
+            }
+        }
+    }
+
+    fun refreshMyClubs() {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker ?: return
+        val net = network ?: picker.state.network
+        setUi(picker.copy(state = picker.state.copy(busy = true)))
+        viewModelScope.launch {
+            when (val result = withContext(Dispatchers.IO) { portal.listMyClubs(net) }) {
+                is PortalResult.Success -> {
+                    store.saveMemberClubs(result.value)
+                    showClubPicker(net, result.value, picker.state.timeZone, picker.state.searchQuery, picker.state.searchResults)
+                }
+                is PortalResult.Failure -> {
+                    showClubPicker(net, picker.state.myClubs, picker.state.timeZone, picker.state.searchQuery, picker.state.searchResults)
+                    showError(result.error.userMessage())
+                }
+            }
+        }
+    }
+
+    fun selectMemberClub(club: MemberClub) {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker ?: return
+        activateClub(picker.state.network, club.orgId, club.name, picker.state.timeZone)
+    }
+
+    fun selectSearchHit(hit: ClubSearchHit) {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker ?: return
+        val alreadyMember = picker.state.myClubs.any { it.orgId == hit.orgId }
+        if (alreadyMember) {
+            activateClub(picker.state.network, hit.orgId, hit.name, picker.state.timeZone)
+            return
+        }
+        setUi(picker.copy(state = picker.state.copy(busy = true)))
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { portal.joinClub(picker.state.network, hit.orgId) }
+            activateClub(picker.state.network, hit.orgId, hit.name, picker.state.timeZone)
+        }
+    }
+
+    fun toggleAdvancedClubUrl(show: Boolean) {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker ?: return
+        setUi(picker.copy(state = picker.state.copy(showAdvanced = show)))
+    }
+
+    fun updateAdvancedClubUrl(url: String) {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker ?: return
+        setUi(picker.copy(state = picker.state.copy(advancedUrl = url)))
+    }
+
+    fun submitAdvancedClubUrl() {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker ?: return
+        val parsed = parseClubBookingUrl(picker.state.advancedUrl, timeZone = picker.state.timeZone)
+        if (parsed is ClubUrlResult.Invalid) {
+            showError(parsed.message)
+            return
+        }
+        val club = (parsed as ClubUrlResult.Valid).club
+        val net = picker.state.network
+        setUi(picker.copy(state = picker.state.copy(busy = true)))
+        viewModelScope.launch {
+            val scoped = Session(
+                club = club,
+                email = net.email,
+                cookieHeader = net.cookieHeader,
+                networkHost = net.host,
+            )
+            session = scoped
+            store.saveSession(scoped)
+            showHome(scoped, emptyList(), offline = false)
+            refreshReservations(scoped, quiet = false)
+        }
+    }
+
+    private fun activateClub(net: NetworkSession, orgId: Int, displayName: String, timeZone: String) {
+        val picker = _uiState.value.ui as? CourtsUi.ClubPicker
+        if (picker != null) {
+            setUi(picker.copy(state = picker.state.copy(busy = true)))
+        }
+        viewModelScope.launch {
+            when (
+                val result = withContext(Dispatchers.IO) {
+                    portal.selectClub(net, orgId, displayName, timeZone)
+                }
+            ) {
+                is PortalResult.Failure -> {
+                    if (picker != null) {
+                        setUi(picker.copy(state = picker.state.copy(busy = false)), result.error.userMessage())
+                    } else {
+                        showError(result.error.userMessage())
+                    }
+                }
+                is PortalResult.Success -> {
+                    session = result.value
+                    network = net
                     store.saveSession(result.value)
                     showHome(result.value, emptyList(), offline = false)
                     refreshReservations(result.value, quiet = false)
@@ -265,40 +459,25 @@ class CourtsViewModel(
         if (url.isBlank()) {
             viewModelScope.launch {
                 store.saveFeedUrl(null)
-                val current = session
-                setUi(
-                    CourtsUi.Settings(
-                        session = current,
-                        feedUrl = "",
-                        offlineAgeMinutes = ageMinutes(),
-                    ),
-                )
+                openSettings()
             }
             return
         }
         when (val parsed = FeedUrl.parse(url)) {
             is FeedUrlResult.Valid -> viewModelScope.launch {
-                val normalized = parsed.url.value
-                store.saveFeedUrl(normalized)
-                val current = session
-                setUi(
-                    CourtsUi.Settings(
-                        session = current,
-                        feedUrl = normalized,
-                        offlineAgeMinutes = ageMinutes(),
-                    ),
-                )
+                store.saveFeedUrl(parsed.url.value)
+                openSettings()
             }
             is FeedUrlResult.Invalid -> showError(parsed.problem.message)
         }
     }
 
     fun openSettings() {
-        val current = session
         viewModelScope.launch {
             setUi(
                 CourtsUi.Settings(
-                    session = current,
+                    session = session,
+                    network = network,
                     feedUrl = store.readFeedUrl().orEmpty(),
                     offlineAgeMinutes = ageMinutes(),
                 ),
@@ -306,10 +485,22 @@ class CourtsViewModel(
         }
     }
 
+    fun changeClub() {
+        val net = network ?: return
+        viewModelScope.launch {
+            store.clearActiveClub()
+            session = null
+            val clubs = store.readMemberClubs()
+            showClubPicker(net, clubs, store.readTimeZone())
+            refreshMyClubs()
+        }
+    }
+
     fun signOut() {
         viewModelScope.launch {
             store.signOut()
             session = null
+            network = null
             setUi(CourtsUi.Setup(SetupDraft()))
         }
     }
@@ -334,6 +525,7 @@ class CourtsViewModel(
                 is BookStep.Confirm -> setUi(CourtsUi.Book(ui.session, BookStep.PickCourt(step.slot)))
             }
             is CourtsUi.Detail, is CourtsUi.Settings -> restoreHome()
+            is CourtsUi.ClubPicker -> Unit
             else -> Unit
         }
     }

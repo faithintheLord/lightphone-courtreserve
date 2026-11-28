@@ -1,6 +1,8 @@
 package io.github.faithinthelord.courts.portal
 
 import io.github.faithinthelord.courts.club.ClubRef
+import io.github.faithinthelord.courts.club.ClubSearchHit
+import io.github.faithinthelord.courts.club.MemberClub
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -8,10 +10,14 @@ import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.http.parameters
 import io.ktor.serialization.kotlinx.json.json
@@ -22,11 +28,193 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 class HttpCourtReservePortal(
     private val client: HttpClient = defaultClient(),
 ) : CourtReservePortal {
     private val json = Json { ignoreUnknownKeys = true }
+
+    override suspend fun signInNetwork(email: String, password: String): PortalResult<SignedInNetwork> {
+        val host = NetworkSession.DEFAULT_PORTAL_HOST
+        if (!isAllowedHost(host)) {
+            return PortalResult.Failure(PortalError.Message("That host isn't CourtReserve."))
+        }
+        return runCatching {
+            val response = client.post("https://$host/Online/Account/Login") {
+                contentType(ContentType.Application.Json)
+                header(HttpHeaders.Accept, "application/json")
+                setBody(
+                    NetworkLoginBody(
+                        UserNameOrEmail = email.trim(),
+                        Password = password,
+                        SpGuideId = "",
+                        IsApiCall = true,
+                        GenerateSsoToken = false,
+                    ),
+                )
+            }
+            val body = response.bodyAsText()
+            val cookies = mergeCookies(response, emptyMap())
+            if (!response.status.isSuccess()) {
+                return@runCatching PortalResult.Failure(PortalError.Http(response.status.value))
+            }
+            val parsed = runCatching { json.decodeFromString<NetworkLoginResponse>(body) }.getOrNull()
+            val valid = parsed?.isValid == true || parsed?.IsValid == true
+            if (!valid) {
+                return@runCatching PortalResult.Failure(PortalError.Unauthorized)
+            }
+            val network = NetworkSession(
+                email = email.trim(),
+                cookieHeader = cookieHeader(cookies),
+                host = host,
+            )
+            val clubs = when (val listed = listMyClubs(network)) {
+                is PortalResult.Success -> listed.value
+                is PortalResult.Failure -> emptyList()
+            }
+            PortalResult.Success(SignedInNetwork(network = network, clubs = clubs))
+        }.getOrElse {
+            PortalResult.Failure(PortalError.Network)
+        }
+    }
+
+    override suspend fun listMyClubs(network: NetworkSession): PortalResult<List<MemberClub>> {
+        if (!isAllowedHost(network.host)) {
+            return PortalResult.Failure(PortalError.Message("Invalid host."))
+        }
+        return runCatching {
+            val pages = listOf(
+                "${network.baseUrl}/players/my-clubs",
+                "${network.baseUrl}/players",
+                "https://courtreserve.com/players/my-clubs",
+            )
+            for (url in pages) {
+                val response = client.get(url) {
+                    header(HttpHeaders.Cookie, network.cookieHeader)
+                    header(HttpHeaders.Accept, "text/html")
+                }
+                if (!response.status.isSuccess()) continue
+                val clubs = ClubResolver.parseLandingClubs(response.bodyAsText())
+                if (clubs.isNotEmpty()) {
+                    return@runCatching PortalResult.Success(clubs.sortedByDescending { it.isPrimary })
+                }
+            }
+            PortalResult.Success(emptyList())
+        }.getOrElse {
+            PortalResult.Failure(PortalError.Network)
+        }
+    }
+
+    override suspend fun searchClubs(query: String): PortalResult<List<ClubSearchHit>> {
+        val q = query.trim()
+        if (q.length < 2) {
+            return PortalResult.Failure(PortalError.Message("Type at least 2 letters to search."))
+        }
+        return runCatching {
+            val response = client.get("${NetworkSession.BACKEND_BASE}/api/player-network/search") {
+                header(HttpHeaders.Accept, "application/json")
+                parameter("q", q)
+            }
+            if (!response.status.isSuccess()) {
+                return@runCatching PortalResult.Failure(PortalError.Http(response.status.value))
+            }
+            val parsed = json.decodeFromString<PlayerSearchResponse>(response.bodyAsText())
+            val hits = (parsed.Data?.Clubs ?: emptyList()).map {
+                ClubSearchHit(
+                    orgId = it.OrganizationId,
+                    name = it.Name.trim(),
+                    shortName = it.ShortName,
+                    city = it.City,
+                    state = it.State,
+                    sports = it.Sports,
+                    slug = it.Slug,
+                )
+            }
+            PortalResult.Success(hits)
+        }.getOrElse {
+            PortalResult.Failure(PortalError.Network)
+        }
+    }
+
+    override suspend fun selectClub(
+        network: NetworkSession,
+        orgId: Int,
+        displayName: String,
+        timeZone: String,
+    ): PortalResult<Session> {
+        if (!isAllowedHost(network.host)) {
+            return PortalResult.Failure(PortalError.Message("Invalid host."))
+        }
+        if (runCatching { ZoneId.of(timeZone) }.isFailure) {
+            return PortalResult.Failure(PortalError.Message("Enter a valid time zone (e.g. America/Chicago)."))
+        }
+        return runCatching {
+            val response = client.get("${network.baseUrl}/Online/Portal/PortalNavigation/$orgId") {
+                header(HttpHeaders.Cookie, network.cookieHeader)
+                header(HttpHeaders.Accept, "application/json")
+                header("X-Requested-By", "ReactApp")
+            }
+            if (!response.status.isSuccess()) {
+                return@runCatching PortalResult.Failure(PortalError.Http(response.status.value))
+            }
+            val cookies = mergeCookies(response, parseCookieHeader(network.cookieHeader))
+            when (
+                val resolved = ClubResolver.resolveFromNavigation(
+                    navigationJson = response.bodyAsText(),
+                    host = network.host,
+                    timeZone = timeZone,
+                    fallbackDisplayName = displayName,
+                )
+            ) {
+                is ClubResolveResult.MissingScheduler ->
+                    PortalResult.Failure(PortalError.Message(resolved.message))
+                is ClubResolveResult.Resolved -> PortalResult.Success(
+                    Session(
+                        club = resolved.club,
+                        email = network.email,
+                        cookieHeader = cookieHeader(cookies),
+                        networkHost = network.host,
+                        jwtToken = resolved.jwtToken,
+                        requestData = resolved.requestData,
+                    ),
+                )
+            }
+        }.getOrElse {
+            PortalResult.Failure(PortalError.Network)
+        }
+    }
+
+    override suspend fun joinClub(network: NetworkSession, orgId: Int): PortalResult<Unit> {
+        if (!isAllowedHost(network.host)) {
+            return PortalResult.Failure(PortalError.Message("Invalid host."))
+        }
+        return runCatching {
+            val paths = listOf(
+                "/Online/MyProfile/JoinClub/$orgId",
+                "/Online/Portal/CreateAccountAndRequestAccessToOrg/$orgId",
+            )
+            var lastStatus = 0
+            for (path in paths) {
+                val response = client.get("${network.baseUrl}$path") {
+                    header(HttpHeaders.Cookie, network.cookieHeader)
+                    header(HttpHeaders.Accept, "text/html,application/json")
+                }
+                lastStatus = response.status.value
+                if (response.status.isSuccess() || response.status == HttpStatusCode.Found) {
+                    return@runCatching PortalResult.Success(Unit)
+                }
+            }
+            PortalResult.Failure(
+                PortalError.Message(
+                    "Couldn't join that club automatically (HTTP $lastStatus). " +
+                        "Finish join on courtreserve.com/players, then refresh My Clubs.",
+                ),
+            )
+        }.getOrElse {
+            PortalResult.Failure(PortalError.Network)
+        }
+    }
 
     override suspend fun signIn(club: ClubRef, email: String, password: String): PortalResult<Session> {
         if (!isAllowedHost(club.host)) {
@@ -67,6 +255,7 @@ class HttpCourtReservePortal(
                     club = club,
                     email = email.trim(),
                     cookieHeader = cookieHeader(cookies),
+                    networkHost = club.host,
                 ),
             )
         }.getOrElse {
@@ -146,7 +335,7 @@ class HttpCourtReservePortal(
 
     companion object {
         fun isAllowedHost(host: String): Boolean {
-            val normalized = host.lowercase()
+            val normalized = host.lowercase(Locale.ROOT)
             return normalized == "courtreserve.com" || normalized.endsWith(".courtreserve.com")
         }
 
@@ -207,6 +396,17 @@ class HttpCourtReservePortal(
         fun cookieHeader(cookies: Map<String, String>): String =
             cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
+        fun parseCookieHeader(header: String): Map<String, String> {
+            if (header.isBlank()) return emptyMap()
+            return header.split(';')
+                .map { it.trim() }
+                .filter { it.contains('=') }
+                .associate {
+                    val eq = it.indexOf('=')
+                    it.substring(0, eq) to it.substring(eq + 1)
+                }
+        }
+
         fun looksLikeLoginFailure(body: String): Boolean =
             body.contains("username or password is incorrect", ignoreCase = true) ||
                 body.contains("invalid login", ignoreCase = true)
@@ -242,6 +442,43 @@ private suspend inline fun <T> PortalResult<String>.mapBody(crossinline transfor
             )
         is PortalResult.Failure -> this
     }
+
+@Serializable
+private data class NetworkLoginBody(
+    val UserNameOrEmail: String,
+    val Password: String,
+    val SpGuideId: String = "",
+    val IsApiCall: Boolean = true,
+    val GenerateSsoToken: Boolean = false,
+)
+
+@Serializable
+private data class NetworkLoginResponse(
+    val isValid: Boolean? = null,
+    val IsValid: Boolean? = null,
+    val redirectUrl: String? = null,
+)
+
+@Serializable
+private data class PlayerSearchResponse(
+    val Data: PlayerSearchData? = null,
+)
+
+@Serializable
+private data class PlayerSearchData(
+    val Clubs: List<PlayerSearchClub> = emptyList(),
+)
+
+@Serializable
+private data class PlayerSearchClub(
+    val OrganizationId: Int,
+    val Slug: String? = null,
+    val Name: String,
+    val ShortName: String? = null,
+    val City: String? = null,
+    val State: String? = null,
+    val Sports: String? = null,
+)
 
 @Serializable
 private data class ConsolidatedRequest(
